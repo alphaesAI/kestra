@@ -26,6 +26,7 @@ dependencies = [
     "mmdet==3.3.0",
     "pycocotools>=2.0.7",
     "litellm>=1.0.0",
+    "google-generativeai",
 ]
 
 [build-system]

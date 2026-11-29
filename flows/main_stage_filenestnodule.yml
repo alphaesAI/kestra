@@ -96,7 +96,7 @@ tasks:
   - id: process_each_record
     type: io.kestra.plugin.core.flow.Loop
     values: "{{ outputs.filter_pending_records.vars.records }}"
-    concurrencyLimit: 1
+    concurrencyLimit: 2
     tasks:
       - id: update_status_to_processing
         type: io.kestra.plugin.core.http.Request
