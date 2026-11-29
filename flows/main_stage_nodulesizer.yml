@@ -1,0 +1,123 @@
+id: nodulesizer
+namespace: stage
+description: "Size measurement (long/short diameters) and Gemini VLM report for nodule masks from filenestnodule"
+
+inputs:
+  - id: pixel_spacing_cm
+    type: STRING
+    defaults: "0.02806"
+    description: "Pixel spacing in cm/px (e.g., 0.02806)"
+
+tasks:
+  # ---------------------------------------------------------------
+  # 1. Mount test masks from namespace files and measure
+  # ---------------------------------------------------------------
+  - id: run_sizer
+    type: io.kestra.plugin.scripts.python.Script
+    containerImage: logialphaesai/kestra-local:latest
+    pythonVersion: "3.11"
+    namespaceFiles:
+      enabled: true
+      include:
+        - "tmp/*"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      user: "root"
+    env:
+      PIXEL_SPACING_CM: "{{ inputs.pixel_spacing_cm }}"
+    script: |
+      import os
+      from pathlib import Path
+      from kestra import Kestra
+      from nodule_sizer.measure import measure_nodule
+
+      spacing = float(os.getenv("PIXEL_SPACING_CM", "0.02806"))
+
+      # Look for mounted PNGs (e.g., inside test_masks/)
+      mask_files = sorted(list(Path("tmp").glob("*.png")))
+
+      if not mask_files:
+          print("No mask files found in tmp/.")
+          Kestra.outputs({
+              "has_masks": False,
+              "measurements": [],
+              "long_cm": None,
+              "short_cm": None
+          })
+          raise SystemExit(0)
+
+      measurements = []
+      for local_path in mask_files:
+          result = measure_nodule(local_path, pixel_spacing_cm=spacing)
+          if result is None:
+              print(f"Mask {local_path.name} has no nodule pixels; skipping.")
+              continue
+
+          print(f"{local_path.name} -> {result}")
+          measurements.append({
+              "mask_file": local_path.name,
+              "long_cm": round(result.best_long_cm, 2) if result.best_long_cm else None,
+              "short_cm": round(result.best_short_cm, 2) if result.best_short_cm else None,
+              "long_px": round(result.best_long_px, 2),
+              "short_px": round(result.best_short_px, 2),
+          })
+
+      has_valid = len(measurements) > 0
+      Kestra.outputs({
+          "has_masks": has_valid,
+          "measurements": measurements,
+          "long_cm": measurements[0]["long_cm"] if has_valid else None,
+          "short_cm": measurements[0]["short_cm"] if has_valid else None,
+      })
+
+  # ---------------------------------------------------------------
+  # 2. Call Gemini VLM to generate a radiology description
+  # ---------------------------------------------------------------
+  - id: run_vlm
+    type: io.kestra.plugin.scripts.python.Script
+    runIf: "{{ outputs.run_sizer.vars.has_masks }}"
+    containerImage: logialphaesai/kestra-local:latest
+    pythonVersion: "3.11"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      user: "root"
+    env:
+      MEASUREMENTS_JSON: "{{ outputs.run_sizer.vars.measurements | toJson }}"
+      GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
+    script: |
+      import os
+      import json
+      from kestra import Kestra
+      import google.generativeai as genai
+
+      api_key = os.getenv("GEMINI_API_KEY")
+      if not api_key:
+          raise RuntimeError("GEMINI_API_KEY not provided via KV store")
+      genai.configure(api_key=api_key)
+
+      measurements = json.loads(os.getenv("MEASUREMENTS_JSON", "[]"))
+      size_lines = "\n".join(
+          f"- {m['mask_file']}: long diameter {m['long_cm']} cm, short diameter {m['short_cm']} cm"
+          for m in measurements
+      )
+      prompt = (
+          f"Lung nodule measurements:\n{size_lines}\n\n"
+          "Write a concise radiology report describing the nodule(s), their size, "
+          "and any relevant clinical impression."
+      )
+
+      model = genai.GenerativeModel("gemini-3.5-flash-lite")
+      response = model.generate_content(prompt)
+      text = response.text
+      print(text)
+      Kestra.outputs({"vlm_report": text})
+
+  # ---------------------------------------------------------------
+  # 3. Log the final results
+  # ---------------------------------------------------------------
+  - id: log_results
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      Has masks: {{ outputs.run_sizer.vars.has_masks }}
+      Size – long {{ outputs.run_sizer.vars.long_cm | default('N/A') }} cm, short {{ outputs.run_sizer.vars.short_cm | default('N/A') }} cm.
+      VLM report: {{ outputs.run_vlm.vars.vlm_report | default('skipped') }}
