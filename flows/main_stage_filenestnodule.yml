@@ -607,6 +607,7 @@ tasks:
                 env:
                   RECORD_JSON: "{{ item.value }}"
                   SLICE_NAME: "{{ item.value }}"
+                  SLICE_FILE_ID: "{{ fromJson(outputs.get_staging_record_details.body).file_id | default(fromJson(item.value).file_id) }}_{{ item.value | replace('.npy', '') }}"
                   DICOM_METADATA_JSON: "{{ outputs.check_and_split_dicom.vars.dicom_metadata | json }}"
                   TRACE_JSON: "{{ outputs.select_and_output.vars.trace | json }}"
                   MASK_FILES_JSON: "{{ outputs.select_and_output.vars.mask_files | json }}"
@@ -617,13 +618,41 @@ tasks:
                   import os
                   from kestra import Kestra
 
+                  trace_data = json.loads(os.getenv("TRACE_JSON", "{}"))
+                  measurements = json.loads(os.getenv("MEASUREMENTS_JSON", "[]"))
+                  summary_text = os.getenv("VLM_REPORT", "")
+
+                  accepted_scores = [
+                      j.get("score") for j in trace_data.get("judged", []) if j.get("accepted")
+                  ]
+                  nodules = []
+                  for idx, m in enumerate(measurements):
+                      nodules.append({
+                          "size_cm": m.get("long_cm"),
+                          "short_cm": m.get("short_cm"),
+                          "long_px": m.get("long_px"),
+                          "short_px": m.get("short_px"),
+                          "area_px": m.get("area_px"),
+                          "bounding_box": m.get("bounding_box"),
+                          "center": m.get("center"),
+                          "mask_file": m.get("mask_file"),
+                          "confidence": accepted_scores[idx] if idx < len(accepted_scores) else None,
+                      })
+
+                  imaging_slice = {
+                      "file_id": os.getenv("SLICE_FILE_ID"),
+                      "summary": summary_text or None,
+                      "nodule": nodules if nodules else None,
+                  }
+
                   final_payload = {
                       "slice": os.getenv("SLICE_NAME"),
                       "dicom_metadata": json.loads(os.getenv("DICOM_METADATA_JSON", "{}")),
                       "mask_files": json.loads(os.getenv("MASK_FILES_JSON", "[]")),
-                      "measurements": json.loads(os.getenv("MEASUREMENTS_JSON", "[]")),
-                      "summary": os.getenv("VLM_REPORT", ""),
-                      "trace": json.loads(os.getenv("TRACE_JSON", "{}")),
+                      "measurements": measurements,
+                      "summary": summary_text,
+                      "imaging_slice": imaging_slice,
+                      "trace": trace_data,
                   }
                   print(json.dumps(final_payload, indent=2))
                   Kestra.outputs(final_payload)
@@ -637,7 +666,10 @@ tasks:
               {
                 "status": "completed",
                 "updated_by": "kestra-filenestnodule",
-                "summary": {{ outputs.final_output.vars.summary | default('') | toJson }}
+                "summary": {{ outputs.final_output.vars.summary | default('') | toJson }},
+                "imaging_slices": [
+                  {{ outputs.final_output.vars.imaging_slice | toJson }}
+                ]
               }
         else:
           - id: log_redirect_to_filenestdev
