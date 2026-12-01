@@ -28,6 +28,11 @@ inputs:
     defaults: "configs/moe_detection_release.yml"  # Make sure this matches your exact namespace file extension
     description: "Path to MoE detection config"
 
+  - id: pixel_spacing_cm
+    type: STRING
+    defaults: "0.02806"
+    description: "Fallback pixel spacing in cm/px if not present in DICOM metadata"
+
 triggers:
   - id: schedule_check_pending
     type: io.kestra.plugin.core.trigger.Schedule
@@ -157,10 +162,12 @@ tasks:
           downloaded_file: "{{ outputs.download_filenest_file.uri }}"
         outputFiles:
           - "slice_*.npy"
+          - "slice_*.png"
         script: |
           import os
           from pathlib import Path
           import numpy as np
+          from PIL import Image
           from kestra import Kestra
 
           file_path = Path("downloaded_file")
@@ -195,13 +202,39 @@ tasks:
                   raise ValueError(f"Unsupported DICOM pixel_array shape: {arr.shape}")
 
               slice_files = []
+              slice_png_files = []
               for idx, sl in enumerate(slices):
                   out_name = f"slice_{idx:04d}.npy"
                   np.save(out_name, sl)
                   slice_files.append(out_name)
 
+                  # Save 8-bit PNG of the slice
+                  sl_min, sl_max = float(sl.min()), float(sl.max())
+                  if sl_max > sl_min:
+                      sl_u8 = ((sl - sl_min) / (sl_max - sl_min) * 255.0).astype(np.uint8)
+                  else:
+                      sl_u8 = np.zeros_like(sl, dtype=np.uint8)
+                  png_name = f"slice_{idx:04d}.png"
+                  Image.fromarray(sl_u8).save(png_name)
+                  slice_png_files.append(png_name)
+
+              ps = getattr(ds, "PixelSpacing", None)
+              pixel_spacing_cm = float(ps[0]) / 10.0 if ps and len(ps) >= 1 else None
+              dicom_metadata = {
+                  "pixel_spacing_cm": pixel_spacing_cm,
+                  "slice_thickness": float(getattr(ds, "SliceThickness", 0)) if hasattr(ds, "SliceThickness") else None,
+                  "modality": str(getattr(ds, "Modality", "")),
+                  "study_instance_uid": str(getattr(ds, "StudyInstanceUID", "")),
+                  "series_instance_uid": str(getattr(ds, "SeriesInstanceUID", "")),
+              }
+
               print(f"Split DICOM '{filename}' into {len(slice_files)} slice(s)")
-              Kestra.outputs({"is_dicom": True, "slice_files": slice_files})
+              Kestra.outputs({
+                  "is_dicom": True,
+                  "slice_files": slice_files,
+                  "slice_png_files": slice_png_files,
+                  "dicom_metadata": dicom_metadata,
+              })
 
       - id: route_by_file_type
         type: io.kestra.plugin.core.flow.If
@@ -462,6 +495,150 @@ tasks:
                       "mask_files": saved_mask_files,
                       "trace": summary_data,
                   })
+
+              - id: run_sizer
+                type: io.kestra.plugin.scripts.python.Script
+                runIf: "{{ outputs.select_and_output.vars.num_final_masks > 0 }}"
+                containerImage: logialphaesai/kestra-local:latest
+                pythonVersion: "3.11"
+                taskRunner:
+                  type: io.kestra.plugin.scripts.runner.docker.Docker
+                  user: "root"
+                env:
+                  MASK_FILES_JSON: "{{ outputs.select_and_output.vars.mask_files | json }}"
+                  DICOM_PIXEL_SPACING_CM: "{{ outputs.check_and_split_dicom.vars.dicom_metadata.pixel_spacing_cm | default('') }}"
+                  FALLBACK_PIXEL_SPACING_CM: "{{ inputs.pixel_spacing_cm }}"
+                inputFiles: "{{ outputs.select_and_output.outputFiles }}"
+                script: |
+                  import json
+                  import os
+                  from pathlib import Path
+                  import numpy as np
+                  from PIL import Image
+                  from kestra import Kestra
+                  from nodule_sizer.measure import measure_nodule
+
+                  mask_files = json.loads(os.getenv("MASK_FILES_JSON", "[]"))
+                  dicom_spacing = os.getenv("DICOM_PIXEL_SPACING_CM", "").strip()
+                  fallback_spacing = os.getenv("FALLBACK_PIXEL_SPACING_CM", "0.02806").strip()
+                  spacing = float(dicom_spacing) if dicom_spacing and dicom_spacing != "None" else float(fallback_spacing)
+
+                  measurements = []
+                  for fname in mask_files:
+                      p = Path(fname)
+                      if not p.exists():
+                          continue
+                      result = measure_nodule(p, pixel_spacing_cm=spacing)
+                      if result is None:
+                          continue
+
+                      mask_arr = np.array(Image.open(p).convert("L")) > 127
+                      ys, xs = np.where(mask_arr)
+                      bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())] if len(xs) > 0 else None
+                      center = [round(float(xs.mean()), 2), round(float(ys.mean()), 2)] if len(xs) > 0 else None
+
+                      measurements.append({
+                          "mask_file": fname,
+                          "long_cm": round(result.best_long_cm, 2) if result.best_long_cm else None,
+                          "short_cm": round(result.best_short_cm, 2) if result.best_short_cm else None,
+                          "long_px": round(result.best_long_px, 2),
+                          "short_px": round(result.best_short_px, 2),
+                          "area_px": result.area_px,
+                          "bounding_box": bbox,
+                          "center": center,
+                      })
+
+                  Kestra.outputs({
+                      "has_masks": len(measurements) > 0,
+                      "pixel_spacing_cm": spacing,
+                      "measurements": measurements,
+                      "long_cm": measurements[0]["long_cm"] if measurements else None,
+                      "short_cm": measurements[0]["short_cm"] if measurements else None,
+                      "region": measurements[0]["bounding_box"] if measurements else None,
+                  })
+
+              - id: run_vlm
+                type: io.kestra.plugin.scripts.python.Script
+                runIf: "{{ outputs.select_and_output.vars.num_final_masks > 0 and outputs.run_sizer.vars.has_masks == true }}"
+                containerImage: logialphaesai/kestra-local:latest
+                pythonVersion: "3.11"
+                taskRunner:
+                  type: io.kestra.plugin.scripts.runner.docker.Docker
+                  user: "root"
+                env:
+                  MEASUREMENTS_JSON: "{{ outputs.run_sizer.vars.measurements | json }}"
+                  GEMINI_API_KEY: "{{ kv('GEMINI_API_KEY') }}"
+                script: |
+                  import json
+                  import os
+                  from kestra import Kestra
+                  import google.generativeai as genai
+
+                  api_key = os.getenv("GEMINI_API_KEY")
+                  if not api_key:
+                      raise RuntimeError("GEMINI_API_KEY not provided via KV store")
+                  genai.configure(api_key=api_key, transport="rest")
+
+                  measurements = json.loads(os.getenv("MEASUREMENTS_JSON", "[]"))
+                  size_lines = "\n".join(
+                      f"- {m['mask_file']}: long={m['long_cm']} cm, short={m['short_cm']} cm, "
+                      f"bbox={m['bounding_box']}, area={m['area_px']} px"
+                      for m in measurements
+                  )
+                  prompt = (
+                      f"Lung nodule measurements:\n{size_lines}\n\n"
+                      "Write a concise radiology report describing the nodule(s), their size, "
+                      "and any relevant clinical impression."
+                  )
+
+                  model = genai.GenerativeModel("gemini-2.5-flash")
+                  response = model.generate_content(prompt, request_options={"timeout": 60})
+                  text = response.text
+                  print(text)
+                  Kestra.outputs({"vlm_report": text})
+
+              - id: final_output
+                type: io.kestra.plugin.scripts.python.Script
+                containerImage: logialphaesai/kestra-local:latest
+                pythonVersion: "3.11"
+                taskRunner:
+                  type: io.kestra.plugin.scripts.runner.docker.Docker
+                  user: "root"
+                env:
+                  RECORD_JSON: "{{ item.value }}"
+                  SLICE_NAME: "{{ item.value }}"
+                  DICOM_METADATA_JSON: "{{ outputs.check_and_split_dicom.vars.dicom_metadata | json }}"
+                  TRACE_JSON: "{{ outputs.select_and_output.vars.trace | json }}"
+                  MASK_FILES_JSON: "{{ outputs.select_and_output.vars.mask_files | json }}"
+                  MEASUREMENTS_JSON: "{{ outputs.run_sizer.vars.measurements | default([]) | json }}"
+                  VLM_REPORT: "{{ outputs.run_vlm.vars.vlm_report | default('') }}"
+                script: |
+                  import json
+                  import os
+                  from kestra import Kestra
+
+                  final_payload = {
+                      "slice": os.getenv("SLICE_NAME"),
+                      "dicom_metadata": json.loads(os.getenv("DICOM_METADATA_JSON", "{}")),
+                      "mask_files": json.loads(os.getenv("MASK_FILES_JSON", "[]")),
+                      "measurements": json.loads(os.getenv("MEASUREMENTS_JSON", "[]")),
+                      "summary": os.getenv("VLM_REPORT", ""),
+                      "trace": json.loads(os.getenv("TRACE_JSON", "{}")),
+                  }
+                  print(json.dumps(final_payload, indent=2))
+                  Kestra.outputs(final_payload)
+
+          - id: patch_staging_completed
+            type: io.kestra.plugin.core.http.Request
+            uri: "{{ inputs.fhir_staging_base_url }}/api/v1/staging-records/{{ fromJson(item.value).staging_record_id }}"
+            method: PATCH
+            contentType: application/json
+            body: |
+              {
+                "status": "completed",
+                "updated_by": "kestra-filenestnodule",
+                "summary": {{ outputs.final_output.vars.summary | default('') | toJson }}
+              }
         else:
           - id: log_redirect_to_filenestdev
             type: io.kestra.plugin.core.log.Log
