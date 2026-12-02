@@ -25,7 +25,7 @@ inputs:
 
   - id: moe_config_path
     type: STRING
-    defaults: "configs/moe_detection_release.yml"  # Make sure this matches your exact namespace file extension
+    defaults: "configs/moe_detection_release.yml"
     description: "Path to MoE detection config"
 
   - id: pixel_spacing_cm
@@ -263,6 +263,11 @@ tasks:
             type: io.kestra.plugin.core.flow.Loop
             values: "{{ outputs.check_and_split_dicom.vars.slice_files }}"
             concurrencyLimit: 2
+            fetchType: FETCH
+            outputs:
+              - id: slice_payload
+                type: JSON
+                value: "{{ outputs.final_output.vars }}"
             tasks:
               - id: call_load_slice
                 type: io.kestra.plugin.scripts.python.Script
@@ -642,18 +647,11 @@ tasks:
                   slice_name = os.getenv("SLICE_NAME", "slice_0000.npy")
                   png_name = slice_name.replace(".npy", ".png")
 
-                  # Rename input file from .npy to .png if needed, or read slice.png directly
-                  input_file = Path("slice.png")
-                  if input_file.exists():
-                      # If outputFiles[item.value] pointed to the .npy file, let's render the correct .png output file instead:
-                      pass
-
                   with open("slice.png", "rb") as f:
                       raw = f.read()
 
                   headers = {"Authorization": f"Bearer {api_key}"}
                   with httpx.Client(timeout=60.0) as client:
-                      # 1. Init upload -> get presigned URL
                       init_resp = client.post(
                           f"{api_url}/v1/projects/{project_id}/files/upload",
                           headers=headers,
@@ -668,7 +666,6 @@ tasks:
                       file_id = init_data["file_id"]
                       upload_url = init_data["upload_url"]
 
-                      # 2. PUT bytes directly to presigned storage URL
                       put_resp = client.put(
                           upload_url,
                           content=raw,
@@ -676,7 +673,6 @@ tasks:
                       )
                       put_resp.raise_for_status()
 
-                      # 3. Confirm upload
                       confirm_resp = client.post(
                           f"{api_url}/v1/projects/{project_id}/files/{file_id}/confirm",
                           headers=headers,
@@ -758,24 +754,24 @@ tasks:
               type: io.kestra.plugin.scripts.runner.docker.Docker
               user: "root"
             env:
-              SLICE_FILES_JSON: "{{ outputs.check_and_split_dicom.vars.slice_files | toJson }}"
-              FINAL_OUTPUTS_JSON: "{{ outputs.final_output | toJson }}"
+              ALL_SLICES_JSON: "{{ loopOutputs(outputs.process_each_slice.outputs, 'slice_payload') | toJson }}"
             script: |
               import json
               import os
               from kestra import Kestra
 
-              slice_files = json.loads(os.getenv("SLICE_FILES_JSON", "[]"))
-              final_outputs = json.loads(os.getenv("FINAL_OUTPUTS_JSON", "{}"))
+              all_slices = json.loads(os.getenv("ALL_SLICES_JSON", "[]"))
 
               imaging_slices = []
               summaries = []
-              for sname in slice_files:
-                  vars_dict = final_outputs.get(sname, {}).get("vars", {})
-                  img_slice = vars_dict.get("imaging_slice")
+              for item in all_slices:
+                  if not isinstance(item, dict):
+                      continue
+                  img_slice = item.get("imaging_slice")
                   if img_slice:
                       imaging_slices.append(img_slice)
-                  s = vars_dict.get("summary", "").strip()
+                  s = (item.get("summary") or "").strip()
+                  sname = item.get("slice", "")
                   if s:
                       summaries.append(f"[{sname}] {s}")
 
