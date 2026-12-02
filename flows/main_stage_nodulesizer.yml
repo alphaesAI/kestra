@@ -33,7 +33,6 @@ tasks:
 
       spacing = float(os.getenv("PIXEL_SPACING_CM", "0.02806"))
 
-      # Look for mounted PNGs (e.g., inside test_masks/)
       mask_files = sorted(list(Path("tmp").glob("*.png")))
 
       if not mask_files:
@@ -75,7 +74,7 @@ tasks:
   # ---------------------------------------------------------------
   - id: run_vlm
     type: io.kestra.plugin.scripts.python.Script
-    runIf: "{{ outputs.run_sizer.vars.has_masks }}"
+    runIf: "{{ outputs.run_sizer.vars.has_masks == true }}"
     containerImage: logialphaesai/kestra-local:latest
     pythonVersion: "3.11"
     taskRunner:
@@ -103,7 +102,9 @@ tasks:
       prompt = (
           f"Lung nodule measurements:\n{size_lines}\n\n"
           "Write a concise radiology report describing the nodule(s), their size, "
-          "and any relevant clinical impression."
+          "and any relevant clinical impression. "
+          "Do NOT use LaTeX or dollar sign notation (e.g., do not write $...$ or \\text{}). "
+          "Format all numbers and measurements strictly in plain text (e.g., write '2.67 cm', not '$2.67\\text{ cm}$')."
       )
 
       model = genai.GenerativeModel("gemini-3.5-flash-lite")
