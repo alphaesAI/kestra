@@ -634,7 +634,7 @@ tasks:
                   FILENEST_PROJECT_ID: "{{ inputs.filenest_project_id }}"
                   SLICE_NAME: "{{ item.value }}"
                 inputFiles:
-                  slice.png: "{{ outputs.check_and_split_dicom.outputFiles[item.value | replace('.npy', '.png')] }}"
+                  slice.png: "{{ outputs.check_and_split_dicom.outputFiles[item.value | replace({'.npy': '.png'})] }}"
                 script: |
                   import os
                   import httpx
@@ -753,14 +753,14 @@ tasks:
             taskRunner:
               type: io.kestra.plugin.scripts.runner.docker.Docker
               user: "root"
-            env:
-              ALL_SLICES_JSON: "{{ loopOutputs(outputs.process_each_slice.outputs, 'slice_payload') | toJson }}"
+            inputFiles:
+              all_slices.json: "{{ loopOutputs(outputs.process_each_slice.outputs, 'slice_payload') | toJson }}"
             script: |
               import json
-              import os
               from kestra import Kestra
 
-              all_slices = json.loads(os.getenv("ALL_SLICES_JSON", "[]"))
+              with open("all_slices.json", "r", encoding="utf-8") as f:
+                  all_slices = json.load(f)
 
               imaging_slices = []
               summaries = []
