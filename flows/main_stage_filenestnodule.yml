@@ -101,7 +101,7 @@ tasks:
   - id: process_each_record
     type: io.kestra.plugin.core.flow.Loop
     values: "{{ outputs.filter_pending_records.vars.records }}"
-    concurrencyLimit: 5
+    concurrencyLimit: 1
     tasks:
       - id: update_status_to_processing
         type: io.kestra.plugin.core.http.Request
@@ -130,7 +130,7 @@ tasks:
 
       - id: get_filenest_download_url
         type: io.kestra.plugin.core.http.Request
-        uri: "{{ inputs.filenest_api_url }}/v1/projects/{{ inputs.filenest_project_id }}/files/{{ fromJson(outputs.get_staging_record_details.body).file_id | default(fromJson(item.value).file_id) }}/download?ttl=3600"
+        uri: "{{ inputs.filenest_api_url | regexReplace('/+$', '') }}/v1/projects/{{ inputs.filenest_project_id }}/files/{{ fromJson(outputs.get_staging_record_details.body).file_id | default(fromJson(item.value).file_id) }}/download?ttl=3600"
         method: GET
         headers:
           Authorization: "Bearer {{ inputs.filenest_api_key }}"
@@ -704,8 +704,6 @@ tasks:
 
                   slice_name = os.getenv("SLICE_NAME", "")
                   file_id = os.getenv("FILE_ID", "")
-                  slice_suffix = slice_name.replace(".npy", "")
-                  slice_file_id = f"{file_id}_{slice_suffix}"
 
                   trace_data = json.loads(os.getenv("TRACE_JSON", "{}"))
                   measurements = json.loads(os.getenv("MEASUREMENTS_JSON", "[]"))
@@ -729,7 +727,7 @@ tasks:
                       })
 
                   imaging_slice = {
-                      "file_id": slice_file_id,
+                      "file_id": file_id,
                       "summary": summary_text or None,
                       "nodule": nodules if nodules else None,
                   }

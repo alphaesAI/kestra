@@ -1,0 +1,77 @@
+id: nodule
+namespace: stage
+description: "staging the Process task runner nodule pipeline."
+
+variables:
+  moe_config_path: "configs/moe_detection_release.yml"
+  pixel_spacing_cm: "0.02806"
+
+tasks:
+  - id: fetch_pending_records
+    type: io.kestra.plugin.core.http.Request
+    uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/?status=pending"
+    method: GET
+    contentType: application/json
+    options:
+      allowFailed: true
+
+  - id: filter_pending_records
+    type: io.kestra.plugin.scripts.python.Script
+    pythonVersion: "3.11"
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    beforeCommands:
+      - . /app/.venv/bin/activate
+    inputFiles:
+      pending_response.json: "{{ outputs.fetch_pending_records.body }}"
+    script: |
+      import json
+      from kestra import Kestra
+
+      with open("pending_response.json", "r", encoding="utf-8") as f:
+          content = f.read().strip()
+          try:
+              data = json.loads(content) if content else {}
+          except Exception:
+              data = {}
+
+      records = data.get("data", []) if isinstance(data, dict) else []
+      valid_records = []
+      for r in records:
+          staging_id = r.get("staging_record_id") or r.get("id")
+          file_id = r.get("file_id")
+          filename = r.get("attachment_title") or r.get("filename") or str(file_id or "unknown")
+          content_type = (r.get("attachment_content_type") or r.get("content_type") or "").lower()
+
+          if staging_id and file_id:
+              valid_records.append({
+                  "staging_record_id": str(staging_id),
+                  "file_id": str(file_id),
+                  "filename": filename,
+                  "content_type": content_type,
+                  "patient_id": str(r.get("patient_id") or ""),
+                  "encounter_id": str(r.get("encounter_id") or ""),
+                  "service_request_id": str(r.get("service_request_id") or ""),
+              })
+
+      print(f"Total pending: {len(records)}, Valid pending: {len(valid_records)}")
+      Kestra.outputs({"records": valid_records, "has_records": len(valid_records) > 0})
+  
+  # -------------------------------------------------------------------------
+  # 3. Process each pending record
+  # -------------------------------------------------------------------------
+  - id: process_each_record
+    type: io.kestra.plugin.core.flow.Loop
+    values: "{{ outputs.filter_pending_records.vars.records }}"
+    concurrencyLimit: 1
+    tasks:
+      - id: update_status_to_processing
+        type: io.kestra.plugin.core.http.Request
+        uri: "{{ kv('FHIR_STAGING_BASE_URL') }}/api/v1/staging-records/{{ fromJson(item.value).staging_record_id }}"
+        method: PATCH
+        contentType: application/json
+        body: |
+          {
+            "status": "processing",
+            "updated_by": "kestra-filenestnodule"
+          }
