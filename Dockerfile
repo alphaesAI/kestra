@@ -22,9 +22,7 @@ RUN uv pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download
 
 # 3. Copy project files
 COPY src   /app/src
-COPY flows /app/flows
-COPY examples /app/examples
-COPY pyproject.toml  /app/
+COPY flows/main_stage_filenestnodule.yml /app/flows/main_stage_filenestnodule.yml
 COPY requirements.txt /app/
 COPY README.md       /app/
 
